@@ -1,23 +1,29 @@
-import 'dart:convert';
+import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart'
+    show CollectionReference, FirebaseFirestore;
+import 'package:firebase_auth/firebase_auth.dart' show User;
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:material_ui/material_ui.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 
-/// App data + local saving (on the device, no backend).
-/// Every change calls notifyListeners(), which also saves to the device.
+/// App data, stored in Cloud Firestore under the signed-in user:
+///   users/{uid}/pets/{id}
+///   users/{uid}/records/{id}
+///   users/{uid}/appointments/{id}
+///
+/// Firestore listeners keep the lists below up to date in real time, so the
+/// screens (which listen to this ChangeNotifier) rebuild automatically.
+/// Writes show up instantly, even offline, and sync when the connection returns.
 class AppState extends ChangeNotifier {
   AppState._();
   static final AppState instance = AppState._();
 
-  /// true  = every NEW account starts with the sample pets/records (good for demos)
-  /// false = every NEW account starts empty
-  static const seedNewAccounts = false;
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
 
-  static const _storagePrefix = 'petinfo_data_v1_';
-  String _storageKey = '';
-  bool _loaded = false;
+  String _uid = '';
+  final List<StreamSubscription<dynamic>> _subs = [];
 
   String userName = '';
   String email = '';
@@ -30,6 +36,8 @@ class AppState extends ChangeNotifier {
   final List<Pet> pets = [];
   final List<MedicalRecord> records = [];
   final List<Appointment> appointments = [];
+
+  /// In-app notifications are not stored in Firestore (kept in memory only).
   final List<AppNotification> notifications = [];
 
   static const vaccines = [
@@ -57,192 +65,96 @@ class AppState extends ChangeNotifier {
     ),
   ];
 
-  // ---------------- Sample data ----------------
-  void _seed() {
-    _seedData();
-    _seedNotifications();
+  // ---------------- Firestore plumbing ----------------
+  CollectionReference<Map<String, dynamic>> _col(String name) =>
+      _db.collection('users').doc(_uid).collection(name);
+
+  /// Called by AuthService after a user signs in.
+  /// Starts the live listeners and waits for the first data to arrive so the
+  /// Home screen already has its pets/appointments when it appears.
+  Future<void> start(User user) async {
+    _stopListening();
+    _clearData();
+    _uid = user.uid;
+    userName = (user.displayName ?? '').trim();
+    email = user.email ?? '';
+    try {
+      await Future.wait([
+        _listen<Pet>('pets', pets, Pet.fromJson),
+        _listen<MedicalRecord>('records', records, MedicalRecord.fromJson),
+        _listen<Appointment>(
+            'appointments', appointments, Appointment.fromJson),
+      ]).timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      debugPrint('Firestore: first load took too long, continuing anyway.');
+    }
+    notifyListeners();
   }
 
-  void _clear() {
+  /// Called on log out: stop listening and forget this user's data in memory.
+  /// (The data itself stays safe in Firestore.)
+  void unload() {
+    _stopListening();
+    _clearData();
+    userName = '';
+    email = '';
+    _uid = '';
+  }
+
+  void _stopListening() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
+  }
+
+  void _clearData() {
     pets.clear();
     records.clear();
     appointments.clear();
     notifications.clear();
   }
 
-  void _seedData() {
-    pets
-      ..clear()
-      ..addAll([
-        Pet(
-            id: 'p1',
-            name: 'Milo',
-            species: 'Cat',
-            breed: 'Persian',
-            gender: 'Male',
-            dob: DateTime(2023, 3, 12),
-            weightKg: 4.5),
-        Pet(
-            id: 'p2',
-            name: 'Buddy',
-            species: 'Dog',
-            breed: 'Golden Retriever',
-            gender: 'Male',
-            dob: DateTime(2024, 6, 20),
-            weightKg: 18.0),
-      ]);
-    records
-      ..clear()
-      ..addAll([
-        MedicalRecord(
-            id: 'r1',
-            petId: 'p1',
-            type: 'General Check-up',
-            date: DateTime(2026, 10, 15),
-            clinic: 'ABC Veterinary Clinic',
-            diagnosis:
-                'Routine health examination. Milo is in good overall health.',
-            medication: 'No medication required.'),
-        MedicalRecord(
-            id: 'r2',
-            petId: 'p1',
-            type: 'Treatment',
-            date: DateTime(2026, 6, 10),
-            clinic: 'ABC Veterinary Clinic',
-            diagnosis: 'Skin irritation treatment.',
-            medication: 'Medicated shampoo twice a week for 2 weeks.'),
-      ]);
-    appointments
-      ..clear()
-      ..addAll([
-        Appointment(
-            id: 'a1',
-            petId: 'p1',
-            type: 'Veterinary Check-up',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 5),
-            time: const TimeOfDay(hour: 10, minute: 0),
-            notes: 'Routine health examination and weight check.'),
-        Appointment(
-            id: 'a2',
-            petId: 'p2',
-            type: 'Vaccination',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 12),
-            time: const TimeOfDay(hour: 14, minute: 0)),
-        Appointment(
-            id: 'a3',
-            petId: 'p1',
-            type: 'Dental Check-up',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 20),
-            time: const TimeOfDay(hour: 11, minute: 0)),
-      ]);
+  /// Keeps [target] in sync with one Firestore collection.
+  /// The returned future completes when the first snapshot has arrived.
+  Future<void> _listen<T>(
+    String name,
+    List<T> target,
+    T Function(Map<String, dynamic>) fromJson,
+  ) {
+    final firstLoad = Completer<void>();
+    final sub = _col(name).snapshots().listen(
+      (snap) {
+        final items = <T>[];
+        for (final d in snap.docs) {
+          try {
+            items.add(fromJson({...d.data(), 'id': d.id}));
+          } catch (e) {
+            debugPrint('Skipping unreadable "$name" document ${d.id}: $e');
+          }
+        }
+        target
+          ..clear()
+          ..addAll(items);
+        if (!firstLoad.isCompleted) firstLoad.complete();
+        notifyListeners();
+      },
+      onError: (Object e) {
+        // Most common cause: security rules not published (permission-denied).
+        debugPrint('Firestore "$name" listener error: $e');
+        if (!firstLoad.isCompleted) firstLoad.complete();
+      },
+    );
+    _subs.add(sub);
+    return firstLoad.future;
   }
 
-  void _seedNotifications() {
-    notifications
-      ..clear()
-      ..addAll([
-        AppNotification(
-            id: 'n1',
-            title: 'Appointment tomorrow',
-            message: "Milo's Veterinary Check-up is tomorrow at 10:00 AM.",
-            trigger: 'Sent 1 day before an appointment',
-            timeLabel: 'Today',
-            icon: Icons.event_available_outlined,
-            appointmentId: 'a1'),
-        AppNotification(
-            id: 'n2',
-            title: 'Vaccination coming up',
-            message: "Buddy's vaccination is on 12 November 2026.",
-            trigger: 'Sent 3 days before an appointment',
-            timeLabel: 'Yesterday',
-            icon: Icons.vaccines_outlined,
-            appointmentId: 'a2'),
-        AppNotification(
-            id: 'n3',
-            title: 'Reminder saved',
-            message: "Milo's Dental Check-up reminder was added.",
-            trigger: 'Sent when you add an appointment',
-            timeLabel: '2 days ago',
-            icon: Icons.check_circle_outline,
-            appointmentId: 'a3',
-            read: true),
-      ]);
-  }
-
-  // ---------------- Saving on the device ----------------
-  /// Loads the saved data of one account (called by AuthService on login).
-  Future<void> loadForUser({required String email, required String name}) async {
-    _loaded = false;
-    userName = name;
-    this.email = email;
-    _storageKey = '$_storagePrefix${email.toLowerCase()}';
-    _clear();
-    var found = false;
-    var savedRead = <String>{};
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_storageKey);
-      if (raw != null) {
-        final m = jsonDecode(raw) as Map<String, dynamic>;
-        pets.addAll((m['pets'] as List)
-            .map((e) => Pet.fromJson(e as Map<String, dynamic>)));
-        records.addAll((m['records'] as List)
-            .map((e) => MedicalRecord.fromJson(e as Map<String, dynamic>)));
-        appointments.addAll((m['appointments'] as List)
-            .map((e) => Appointment.fromJson(e as Map<String, dynamic>)));
-        savedRead = (m['readNotifications'] as List).cast<String>().toSet();
-        found = true;
-      }
-    } catch (_) {
-      _clear();
-      found = false;
-    }
-    if (!found) {
-      if (seedNewAccounts) _seed();
-    } else if (seedNewAccounts) {
-      _seedNotifications();
-      for (final n in notifications) {
-        n.read = savedRead.contains(n.id);
-      }
-    }
-    _loaded = true;
-  }
-
-  /// Called on log out: forget the account's data in memory (it stays saved on the device).
-  void unload() {
-    _loaded = false;
-    _clear();
-    userName = '';
-    email = '';
-    _storageKey = '';
-  }
-
-  Future<void> _save() async {
-    if (!_loaded) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        _storageKey,
-        jsonEncode({
-          'pets': pets.map((p) => p.toJson()).toList(),
-          'records': records.map((r) => r.toJson()).toList(),
-          'appointments': appointments.map((a) => a.toJson()).toList(),
-          'readNotifications':
-              notifications.where((n) => n.read).map((n) => n.id).toList(),
-        }),
-      );
-    } catch (_) {
-      // Saving is best-effort in this prototype.
-    }
-  }
-
-  @override
-  void notifyListeners() {
-    super.notifyListeners();
-    _save();
+  /// Fire-and-forget write. The UI updates from the local cache immediately,
+  /// so we don't make the user wait for the server.
+  void _write(Future<void> op) {
+    op.catchError((Object e) {
+      debugPrint('Firestore write failed: $e');
+    });
   }
 
   int get unreadCount => notifications.where((n) => !n.read).length;
@@ -279,39 +191,73 @@ class AppState extends ChangeNotifier {
   Appointment? get nextAppointment =>
       upcoming.isEmpty ? null : upcoming.first;
 
-  // ---------------- Commands ----------------
+  // ---------------- Commands: pets ----------------
   void addPet(Pet p) {
     pets.add(p);
     notifyListeners();
+    _write(_col('pets').doc(p.id).set(p.toJson()));
   }
 
+  /// Call after changing fields of an existing pet (edit screen).
+  void updatePet(Pet p) {
+    notifyListeners();
+    _write(_col('pets').doc(p.id).set(p.toJson()));
+  }
+
+  /// Deletes the pet AND its medical records and appointments.
   void removePet(String id) {
+    final batch = _db.batch();
+    batch.delete(_col('pets').doc(id));
+    for (final r in records.where((r) => r.petId == id)) {
+      batch.delete(_col('records').doc(r.id));
+    }
+    for (final a in appointments.where((a) => a.petId == id)) {
+      batch.delete(_col('appointments').doc(a.id));
+    }
     pets.removeWhere((p) => p.id == id);
     records.removeWhere((r) => r.petId == id);
     appointments.removeWhere((a) => a.petId == id);
     notifyListeners();
+    _write(batch.commit());
   }
 
+  // ---------------- Commands: medical records ----------------
   void addRecord(MedicalRecord r) {
     records.add(r);
     notifyListeners();
+    _write(_col('records').doc(r.id).set(r.toJson()));
+  }
+
+  void updateRecord(MedicalRecord r) {
+    notifyListeners();
+    _write(_col('records').doc(r.id).set(r.toJson()));
   }
 
   void removeRecord(String id) {
     records.removeWhere((r) => r.id == id);
     notifyListeners();
+    _write(_col('records').doc(id).delete());
   }
 
+  // ---------------- Commands: appointments ----------------
   void addAppointment(Appointment a) {
     appointments.add(a);
     notifyListeners();
+    _write(_col('appointments').doc(a.id).set(a.toJson()));
+  }
+
+  void updateAppointment(Appointment a) {
+    notifyListeners();
+    _write(_col('appointments').doc(a.id).set(a.toJson()));
   }
 
   void removeAppointment(String id) {
     appointments.removeWhere((a) => a.id == id);
     notifyListeners();
+    _write(_col('appointments').doc(id).delete());
   }
 
+  // ---------------- Notifications (in memory only) ----------------
   void markRead(String id) {
     for (final n in notifications) {
       if (n.id == id) n.read = true;
@@ -326,6 +272,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Call after mutating an existing object in place (edit screens).
+  /// Only redraws the screens. It does NOT save anything: edit screens must
+  /// call updatePet / updateAppointment / updateRecord instead.
   void refresh() => notifyListeners();
 }

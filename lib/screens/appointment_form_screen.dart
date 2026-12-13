@@ -43,7 +43,7 @@ class _AppointmentFormScreenState extends State<AppointmentFormScreen> {
         ..date = _date!
         ..time = _time!
         ..notes = _notes.text.trim();
-      s.refresh();
+        s.updateAppointment(widget.appointment!);   
     } else {
       s.addAppointment(Appointment(
         id: newId(),

@@ -124,7 +124,7 @@ class _PetFormScreenState extends State<PetFormScreen> {
         ..dob = _dob!
         ..weightKg = w
         ..photoBytes = _photo;
-      s.refresh();
+            s.updatePet(p);      
     } else {
       s.addPet(Pet(
         id: newId(),
