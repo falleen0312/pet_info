@@ -123,7 +123,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(width: 12),
               Expanded(
                   child: _StatCard(
-                      value: '${s.appointments.length} Upcoming',
+                      value: '${s.upcoming.length} Upcoming',
                       label: 'Appointment',
                       icon: Icons.calendar_month)),
             ]),

@@ -31,13 +31,45 @@ class _PetFormScreenState extends State<PetFormScreen> {
   late DateTime? _dob = widget.pet?.dob;
   late Uint8List? _photo = widget.pet?.photoBytes;
 
+  // "I don't know the exact date of birth" -> the owner gives an approximate age.
+  bool get _wasEstimated => widget.pet?.dobEstimated ?? false;
+  late bool _unknownDob = _wasEstimated;
+  late final _ageYears = TextEditingController(
+      text: _wasEstimated ? _ageParts(widget.pet!.dob).$1.toString() : '');
+  late final _ageMonths = TextEditingController(
+      text: _wasEstimated ? _ageParts(widget.pet!.dob).$2.toString() : '');
+
   bool get _editing => widget.pet != null;
+
+  /// Splits an age into (whole years, extra months).
+  static (int, int) _ageParts(DateTime dob) {
+    final now = DateTime.now();
+    var months = (now.year - dob.year) * 12 + now.month - dob.month;
+    if (now.day < dob.day) months--;
+    if (months < 0) months = 0;
+    return (months ~/ 12, months % 12);
+  }
+
+  String? _validateYears(String? v) {
+    final y = int.tryParse((v ?? '').trim());
+    if (y == null || y < 0 || y > 40) return 'Enter years (0 if none)';
+    final m = int.tryParse(_ageMonths.text.trim()) ?? 0;
+    if (y == 0 && m == 0) return 'Enter an approximate age';
+    return null;
+  }
+
+  String? _validateMonths(String? v) {
+    final m = int.tryParse((v ?? '').trim());
+    return (m == null || m < 0 || m > 11) ? 'Enter 0 to 11' : null;
+  }
 
   @override
   void dispose() {
     _name.dispose();
     _breed.dispose();
     _weight.dispose();
+    _ageYears.dispose();
+    _ageMonths.dispose();
     super.dispose();
   }
 
@@ -114,6 +146,19 @@ class _PetFormScreenState extends State<PetFormScreen> {
     if (!_form.currentState!.validate()) return;
     final s = AppState.instance;
     final w = double.parse(_weight.text.trim());
+
+    // Exact date, or an estimate worked out from the approximate age
+    // (the 1st of the month, so the age shown matches what was entered).
+    final DateTime dob;
+    if (_unknownDob) {
+      final total = int.parse(_ageYears.text.trim()) * 12 +
+          int.parse(_ageMonths.text.trim());
+      final now = DateTime.now();
+      dob = DateTime(now.year, now.month - total, 1);
+    } else {
+      dob = _dob!;
+    }
+
     if (_editing) {
       final p = widget.pet!;
       p
@@ -121,10 +166,11 @@ class _PetFormScreenState extends State<PetFormScreen> {
         ..species = _species!
         ..breed = _breed.text.trim()
         ..gender = _gender!
-        ..dob = _dob!
+        ..dob = dob
+        ..dobEstimated = _unknownDob
         ..weightKg = w
         ..photoBytes = _photo;
-            s.updatePet(p);      
+      s.updatePet(p);
     } else {
       s.addPet(Pet(
         id: newId(),
@@ -132,7 +178,8 @@ class _PetFormScreenState extends State<PetFormScreen> {
         species: _species!,
         breed: _breed.text.trim(),
         gender: _gender!,
-        dob: _dob!,
+        dob: dob,
+        dobEstimated: _unknownDob,
         weightKg: w,
         photoBytes: _photo,
       ));
@@ -211,19 +258,59 @@ class _PetFormScreenState extends State<PetFormScreen> {
                     .toList(),
                 onChanged: (v) => _gender = v,
               ),
-              PickerField<DateTime>(
-                label: 'Date of Birth',
-                hint: 'DD/MM/YYYY',
-                value: _dob,
-                display: fmtDate,
-                onChanged: (d) => _dob = d,
-                onPick: (ctx) => showDatePicker(
-                  context: ctx,
-                  initialDate: _dob ?? DateTime.now(),
-                  firstDate: DateTime(1995),
-                  lastDate: DateTime.now(),
-                ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                activeColor: AppColors.primary,
+                title: Text("I don't know the exact date of birth",
+                    style: AppText.body),
+                subtitle: Text('An approximate age is fine.',
+                    style: AppText.caption),
+                value: _unknownDob,
+                onChanged: (v) => setState(() => _unknownDob = v ?? false),
               ),
+              const SizedBox(height: 8),
+              if (_unknownDob)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: AppTextField(
+                        label: 'Approximate Age',
+                        hint: '0',
+                        suffixText: 'years',
+                        controller: _ageYears,
+                        keyboardType: TextInputType.number,
+                        validator: _validateYears,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: AppTextField(
+                        label: 'And',
+                        hint: '0',
+                        suffixText: 'months',
+                        controller: _ageMonths,
+                        keyboardType: TextInputType.number,
+                        validator: _validateMonths,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                PickerField<DateTime>(
+                  label: 'Date of Birth',
+                  hint: 'DD/MM/YYYY',
+                  value: _dob,
+                  display: fmtDate,
+                  onChanged: (d) => _dob = d,
+                  onPick: (ctx) => showDatePicker(
+                    context: ctx,
+                    initialDate: _dob ?? DateTime.now(),
+                    firstDate: DateTime(1995),
+                    lastDate: DateTime.now(),
+                  ),
+                ),
               AppTextField(
                 label: 'Weight',
                 hint: 'Enter weight',
