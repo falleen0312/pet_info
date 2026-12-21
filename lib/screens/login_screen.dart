@@ -60,7 +60,10 @@ class _LoginScreenState extends State<LoginScreen> {
                 height: 80,
                 decoration: const BoxDecoration(
                     color: AppColors.primary, shape: BoxShape.circle),
-                child: const Icon(Icons.pets, size: 40, color: Colors.white),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Image.asset('assets/images/paw_white.png'),
+                ),
               ),
             ),
             const SizedBox(height: 16),

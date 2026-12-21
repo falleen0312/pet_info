@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "932226815982",
+    "project_id": "pet-info-e15b5",
+    "storage_bucket": "pet-info-e15b5.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:932226815982:android:0b3403bd5d971699d4e0ff",
+        "android_client_info": {
+          "package_name": "com.example.pet_info"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA4lurm5qWYRKDlEVa2UBL7jZ0O77etkL4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:932226815982:android:5e1977c793e39e51d4e0ff",
+        "android_client_info": {
+          "package_name": "hci.petinfo"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA4lurm5qWYRKDlEVa2UBL7jZ0O77etkL4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

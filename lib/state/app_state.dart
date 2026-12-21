@@ -1,26 +1,45 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:cloud_firestore/cloud_firestore.dart'
+    show CollectionReference, FieldValue, FirebaseFirestore, SetOptions;
+import 'package:firebase_auth/firebase_auth.dart' show User;
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import '../utils/format.dart';
+import 'notification_service.dart';
 
-/// App data + local saving (on the device, no backend).
-/// Every change calls notifyListeners(), which also saves to the device.
+/// App data, stored in Cloud Firestore under the signed-in user:
+///   users/{uid}/pets/{id}
+///   users/{uid}/records/{id}
+///   users/{uid}/appointments/{id}
+///
+/// Firestore listeners keep the lists below up to date in real time, so the
+/// screens (which listen to this ChangeNotifier) rebuild automatically.
+/// Writes show up instantly, even offline, and sync when the connection returns.
 class AppState extends ChangeNotifier {
   AppState._();
   static final AppState instance = AppState._();
 
-  /// true  = every NEW account starts with the sample pets/records (good for demos)
-  /// false = every NEW account starts empty
-  static const seedNewAccounts = false;
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
 
-  static const _storagePrefix = 'petinfo_data_v1_';
-  String _storageKey = '';
-  bool _loaded = false;
+  String _uid = '';
+  final List<StreamSubscription<dynamic>> _subs = [];
+  Timer? _ticker;
 
   String userName = '';
   String email = '';
+
+  /// Profile picture (shown on the Me page). Null = none chosen yet.
+  Uint8List? profilePhoto;
+
+  /// Phone reminders wait until the first load is finished, so they know
+  /// the pets' names.
+  bool _initialLoadDone = false;
 
   String get firstName {
     final parts = userName.trim().split(RegExp(r'\s+'));
@@ -30,7 +49,13 @@ class AppState extends ChangeNotifier {
   final List<Pet> pets = [];
   final List<MedicalRecord> records = [];
   final List<Appointment> appointments = [];
+
+  /// The list shown on the bell / Notifications screen.
+  /// It is not stored anywhere: it is worked out from the appointments
+  /// (see _rebuildNotifications). Only the "read" marks are saved, on the device.
   final List<AppNotification> notifications = [];
+  final Set<String> _readIds = {};
+  String _notifSig = '';
 
   static const vaccines = [
     Vaccine(
@@ -57,195 +82,339 @@ class AppState extends ChangeNotifier {
     ),
   ];
 
-  // ---------------- Sample data ----------------
-  void _seed() {
-    _seedData();
-    _seedNotifications();
+  // ---------------- Firestore plumbing ----------------
+  CollectionReference<Map<String, dynamic>> _col(String name) =>
+      _db.collection('users').doc(_uid).collection(name);
+
+  /// Called by AuthService after a user signs in.
+  /// Starts the live listeners and waits for the first data to arrive so the
+  /// Home screen already has its pets/appointments when it appears.
+  Future<void> start(User user) async {
+    _stopListening();
+    _clearData();
+    _uid = user.uid;
+    userName = (user.displayName ?? '').trim();
+    email = user.email ?? '';
+    await _loadRead();
+    try {
+      await Future.wait([
+        _listenProfile(),
+        _listen<Pet>('pets', pets, Pet.fromJson, onData: _onDataChanged),
+        _listen<MedicalRecord>('records', records, MedicalRecord.fromJson),
+        _listen<Appointment>(
+            'appointments', appointments, Appointment.fromJson,
+            onData: _onDataChanged),
+      ]).timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      debugPrint('Firestore: first load took too long, continuing anyway.');
+    }
+    _initialLoadDone = true;
+    _rebuildNotifications();
+    _syncReminders();
+    // Reminders become "due" as time passes, so check again every 10 seconds.
+    _ticker = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_rebuildNotifications()) notifyListeners();
+    });
+    notifyListeners();
   }
 
-  void _clear() {
+  /// Called on log out: stop listening and forget this user's data in memory.
+  /// (The data itself stays safe in Firestore.)
+  void unload() {
+    _stopListening();
+    _clearData();
+    NotificationService.instance.cancelAll();
+    userName = '';
+    email = '';
+    _uid = '';
+  }
+
+  void _stopListening() {
+    _ticker?.cancel();
+    _ticker = null;
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
+  }
+
+  void _clearData() {
     pets.clear();
     records.clear();
     appointments.clear();
     notifications.clear();
+    _readIds.clear();
+    _notifSig = '';
+    profilePhoto = null;
+    _initialLoadDone = false;
   }
 
-  void _seedData() {
-    pets
-      ..clear()
-      ..addAll([
-        Pet(
-            id: 'p1',
-            name: 'Milo',
-            species: 'Cat',
-            breed: 'Persian',
-            gender: 'Male',
-            dob: DateTime(2023, 3, 12),
-            weightKg: 4.5),
-        Pet(
-            id: 'p2',
-            name: 'Buddy',
-            species: 'Dog',
-            breed: 'Golden Retriever',
-            gender: 'Male',
-            dob: DateTime(2024, 6, 20),
-            weightKg: 18.0),
-      ]);
-    records
-      ..clear()
-      ..addAll([
-        MedicalRecord(
-            id: 'r1',
-            petId: 'p1',
-            type: 'General Check-up',
-            date: DateTime(2026, 10, 15),
-            clinic: 'ABC Veterinary Clinic',
-            diagnosis:
-                'Routine health examination. Milo is in good overall health.',
-            medication: 'No medication required.'),
-        MedicalRecord(
-            id: 'r2',
-            petId: 'p1',
-            type: 'Treatment',
-            date: DateTime(2026, 6, 10),
-            clinic: 'ABC Veterinary Clinic',
-            diagnosis: 'Skin irritation treatment.',
-            medication: 'Medicated shampoo twice a week for 2 weeks.'),
-      ]);
-    appointments
-      ..clear()
-      ..addAll([
-        Appointment(
-            id: 'a1',
-            petId: 'p1',
-            type: 'Veterinary Check-up',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 5),
-            time: const TimeOfDay(hour: 10, minute: 0),
-            notes: 'Routine health examination and weight check.'),
-        Appointment(
-            id: 'a2',
-            petId: 'p2',
-            type: 'Vaccination',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 12),
-            time: const TimeOfDay(hour: 14, minute: 0)),
-        Appointment(
-            id: 'a3',
-            petId: 'p1',
-            type: 'Dental Check-up',
-            clinic: 'ABC Veterinary Clinic',
-            date: DateTime(2026, 11, 20),
-            time: const TimeOfDay(hour: 11, minute: 0)),
-      ]);
+  /// Keeps [target] in sync with one Firestore collection.
+  /// The returned future completes when the first snapshot has arrived.
+  Future<void> _listen<T>(
+    String name,
+    List<T> target,
+    T Function(Map<String, dynamic>) fromJson, {
+    void Function()? onData,
+  }) {
+    final firstLoad = Completer<void>();
+    final sub = _col(name).snapshots().listen(
+      (snap) {
+        final items = <T>[];
+        for (final d in snap.docs) {
+          try {
+            items.add(fromJson({...d.data(), 'id': d.id}));
+          } catch (e) {
+            debugPrint('Skipping unreadable "$name" document ${d.id}: $e');
+          }
+        }
+        target
+          ..clear()
+          ..addAll(items);
+        if (!firstLoad.isCompleted) firstLoad.complete();
+        onData?.call();
+        notifyListeners();
+      },
+      onError: (Object e) {
+        // Most common cause: security rules not published (permission-denied).
+        debugPrint('Firestore "$name" listener error: $e');
+        if (!firstLoad.isCompleted) firstLoad.complete();
+      },
+    );
+    _subs.add(sub);
+    return firstLoad.future;
   }
 
-  void _seedNotifications() {
+  /// Profile picture: kept as text in the user's own Firestore document.
+  Future<void> _listenProfile() {
+    final firstLoad = Completer<void>();
+    final sub = _db.collection('users').doc(_uid).snapshots().listen(
+      (snap) {
+        final text = snap.data()?['photo'] as String?;
+        Uint8List? bytes;
+        if (text != null && text.isNotEmpty) {
+          try {
+            bytes = base64Decode(text);
+          } catch (_) {
+            bytes = null;
+          }
+        }
+        profilePhoto = bytes;
+        if (!firstLoad.isCompleted) firstLoad.complete();
+        notifyListeners();
+      },
+      onError: (Object e) {
+        debugPrint('Firestore profile listener error: $e');
+        if (!firstLoad.isCompleted) firstLoad.complete();
+      },
+    );
+    _subs.add(sub);
+    return firstLoad.future;
+  }
+
+  /// Saves the profile picture (or removes it when [bytes] is null).
+  void setProfilePhoto(Uint8List? bytes) {
+    profilePhoto = bytes;
+    notifyListeners();
+    _write(_db.collection('users').doc(_uid).set(
+      {'photo': bytes == null ? FieldValue.delete() : base64Encode(bytes)},
+      SetOptions(merge: true),
+    ));
+  }
+
+  /// Pets or appointments changed: refresh the bell list and phone reminders.
+  void _onDataChanged() {
+    _rebuildNotifications();
+    if (_initialLoadDone) _syncReminders();
+  }
+
+  /// Keeps the phone's scheduled reminders in step with the appointments.
+  void _syncReminders() {
+    NotificationService.instance.rescheduleAll(
+      appointments,
+      {for (final p in pets) p.id: p.name},
+    );
+  }
+
+  /// Fire-and-forget write. The UI updates from the local cache immediately,
+  /// so we don't make the user wait for the server.
+  void _write(Future<void> op) {
+    op.catchError((Object e) {
+      debugPrint('Firestore write failed: $e');
+    });
+  }
+
+  // ---------------- In-app notifications (bell) ----------------
+  /// Works out the bell list from the appointments:
+  ///  * "Reminder saved" for appointments added in the last 24 hours
+  ///  * one reminder for each entry of NotificationService.reminderOffsets,
+  ///    from the moment it is due until the appointment starts
+  /// Returns true if the list changed (so the caller should notify listeners).
+  bool _rebuildNotifications() {
+    final now = DateTime.now();
+    final found = <(DateTime, AppNotification)>[];
+
+    for (final a in appointments) {
+      final pet = petById(a.petId)?.name ?? 'Your pet';
+      final what = "$pet's ${a.type}";
+      final when = '${fmtDate(a.date)} at ${fmtTime(a.time)}';
+
+      final created = _createdAt(a);
+      if (created != null &&
+          !created.isAfter(now) &&
+          now.difference(created) < const Duration(hours: 24)) {
+        final id = '${a.id}_saved';
+        found.add((
+          created,
+          AppNotification(
+            id: id,
+            title: 'Reminder saved',
+            message: '$what reminder was added for $when.',
+            trigger: 'Sent when you add an appointment',
+            timeLabel: _ago(created, now),
+            icon: Icons.check_circle_outline,
+            appointmentId: a.id,
+            read: _readIds.contains(id),
+          )
+        ));
+      }
+
+      final st = a.statusAt(now);
+      if (a.status == Appointment.scheduled &&
+          !now.isBefore(a.dateTime) &&
+          now.difference(a.dateTime) < const Duration(days: 7)) {
+        // 1) At the appointment time.
+        final nowId = '${a.id}_now';
+        found.add((
+          a.dateTime,
+          AppNotification(
+            id: nowId,
+            title: 'Appointment now',
+            message:
+                '$what is scheduled for now ($when). Mark it as done when it is finished.',
+            trigger: 'Sent at the appointment time',
+            timeLabel: _ago(a.dateTime, now),
+            icon: Icons.alarm,
+            appointmentId: a.id,
+            read: _readIds.contains(nowId),
+          )
+        ));
+        // 2) A few minutes later, if the user still hasn't confirmed.
+        if (st == ApptStatus.overdue) {
+          final overdueAt = a.dateTime.add(Appointment.ongoingWindow);
+          final id = '${a.id}_overdue';
+          found.add((
+            overdueAt,
+            AppNotification(
+              id: id,
+              title: 'Did the appointment happen?',
+              message:
+                  '$what was scheduled for $when. Tap to update it.',
+              trigger: 'Sent when an appointment is overdue',
+              timeLabel: _ago(overdueAt, now),
+              icon: Icons.warning_amber_rounded,
+              appointmentId: a.id,
+              read: _readIds.contains(id),
+            )
+          ));
+        }
+      }
+      if (st != ApptStatus.upcoming) continue; // reminders only before it starts
+      for (var i = 0; i < NotificationService.reminderOffsets.length; i++) {
+        final (offset, label) = NotificationService.reminderOffsets[i];
+        final due = a.dateTime.subtract(offset);
+        if (due.isAfter(now)) continue; // not due yet
+        final id = '${a.id}_r$i';
+        found.add((
+          due,
+          AppNotification(
+            id: id,
+            title: 'Appointment $label',
+            message: '$what is $label ($when).',
+            trigger:
+                'Sent ${label.replaceFirst('in ', '')} before an appointment',
+            timeLabel: _ago(due, now),
+            icon: a.type == 'Vaccination'
+                ? Icons.vaccines_outlined
+                : Icons.event_available_outlined,
+            appointmentId: a.id,
+            read: _readIds.contains(id),
+          )
+        ));
+      }
+    }
+
+    found.sort((x, y) => y.$1.compareTo(x.$1)); // newest first
+    final items = [for (final f in found) f.$2];
+    final sig = items.map((n) => '${n.id}|${n.timeLabel}|${n.read}').join(',');
+    if (sig == _notifSig) return false;
+    _notifSig = sig;
     notifications
       ..clear()
-      ..addAll([
-        AppNotification(
-            id: 'n1',
-            title: 'Appointment tomorrow',
-            message: "Milo's Veterinary Check-up is tomorrow at 10:00 AM.",
-            trigger: 'Sent 1 day before an appointment',
-            timeLabel: 'Today',
-            icon: Icons.event_available_outlined,
-            appointmentId: 'a1'),
-        AppNotification(
-            id: 'n2',
-            title: 'Vaccination coming up',
-            message: "Buddy's vaccination is on 12 November 2026.",
-            trigger: 'Sent 3 days before an appointment',
-            timeLabel: 'Yesterday',
-            icon: Icons.vaccines_outlined,
-            appointmentId: 'a2'),
-        AppNotification(
-            id: 'n3',
-            title: 'Reminder saved',
-            message: "Milo's Dental Check-up reminder was added.",
-            trigger: 'Sent when you add an appointment',
-            timeLabel: '2 days ago',
-            icon: Icons.check_circle_outline,
-            appointmentId: 'a3',
-            read: true),
-      ]);
+      ..addAll(items);
+    return true;
   }
 
-  // ---------------- Saving on the device ----------------
-  /// Loads the saved data of one account (called by AuthService on login).
-  Future<void> loadForUser({required String email, required String name}) async {
-    _loaded = false;
-    userName = name;
-    this.email = email;
-    _storageKey = '$_storagePrefix${email.toLowerCase()}';
-    _clear();
-    var found = false;
-    var savedRead = <String>{};
+  /// Appointment ids made by newId() are timestamps, so they tell us when
+  /// the appointment was added.
+  DateTime? _createdAt(Appointment a) {
+    final micros = int.tryParse(a.id);
+    if (micros == null) return null;
+    try {
+      return DateTime.fromMicrosecondsSinceEpoch(micros);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _ago(DateTime t, DateTime now) {
+    final d = now.difference(t);
+    if (d.inMinutes < 1) return 'Just now';
+    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(t.year, t.month, t.day);
+    final days = today.difference(day).inDays;
+    if (days <= 0) return 'Today';
+    if (days == 1) return 'Yesterday';
+    return '$days days ago';
+  }
+
+  String get _readKey => 'petinfo_read_notifications_$_uid';
+
+  Future<void> _loadRead() async {
+    _readIds.clear();
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_storageKey);
-      if (raw != null) {
-        final m = jsonDecode(raw) as Map<String, dynamic>;
-        pets.addAll((m['pets'] as List)
-            .map((e) => Pet.fromJson(e as Map<String, dynamic>)));
-        records.addAll((m['records'] as List)
-            .map((e) => MedicalRecord.fromJson(e as Map<String, dynamic>)));
-        appointments.addAll((m['appointments'] as List)
-            .map((e) => Appointment.fromJson(e as Map<String, dynamic>)));
-        savedRead = (m['readNotifications'] as List).cast<String>().toSet();
-        found = true;
-      }
-    } catch (_) {
-      _clear();
-      found = false;
+      _readIds.addAll(prefs.getStringList(_readKey) ?? const <String>[]);
+    } catch (e) {
+      debugPrint('Could not load read notifications: $e');
     }
-    if (!found) {
-      if (seedNewAccounts) _seed();
-    } else if (seedNewAccounts) {
-      _seedNotifications();
-      for (final n in notifications) {
-        n.read = savedRead.contains(n.id);
-      }
-    }
-    _loaded = true;
   }
 
-  /// Called on log out: forget the account's data in memory (it stays saved on the device).
-  void unload() {
-    _loaded = false;
-    _clear();
-    userName = '';
-    email = '';
-    _storageKey = '';
-  }
-
-  Future<void> _save() async {
-    if (!_loaded) return;
+  Future<void> _saveRead() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        _storageKey,
-        jsonEncode({
-          'pets': pets.map((p) => p.toJson()).toList(),
-          'records': records.map((r) => r.toJson()).toList(),
-          'appointments': appointments.map((a) => a.toJson()).toList(),
-          'readNotifications':
-              notifications.where((n) => n.read).map((n) => n.id).toList(),
-        }),
-      );
-    } catch (_) {
-      // Saving is best-effort in this prototype.
+      await prefs.setStringList(_readKey, _readIds.toList());
+    } catch (e) {
+      debugPrint('Could not save read notifications: $e');
     }
-  }
-
-  @override
-  void notifyListeners() {
-    super.notifyListeners();
-    _save();
   }
 
   int get unreadCount => notifications.where((n) => !n.read).length;
+
+  void markRead(String id) {
+    _readIds.add(id);
+    _rebuildNotifications();
+    _saveRead();
+    notifyListeners();
+  }
+
+  void markAllRead() {
+    _readIds.addAll(notifications.map((n) => n.id));
+    _rebuildNotifications();
+    _saveRead();
+    notifyListeners();
+  }
 
   // ---------------- Queries ----------------
   Pet? petById(String id) {
@@ -273,59 +442,101 @@ class AppState extends ChangeNotifier {
       records.where((r) => r.petId == petId).toList()
         ..sort((a, b) => b.date.compareTo(a.date));
 
-  List<Appointment> get upcoming => [...appointments]
-    ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+  /// Appointments that are not finished yet (upcoming, in progress or overdue).
+  List<Appointment> get upcoming =>
+      appointments.where((a) => a.status != Appointment.completed).toList()
+        ..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+
+  /// Finished appointments, newest first.
+  List<Appointment> get completedAppointments =>
+      appointments.where((a) => a.status == Appointment.completed).toList()
+        ..sort((a, b) => b.dateTime.compareTo(a.dateTime));
 
   Appointment? get nextAppointment =>
       upcoming.isEmpty ? null : upcoming.first;
 
-  // ---------------- Commands ----------------
+  // ---------------- Commands: pets ----------------
   void addPet(Pet p) {
     pets.add(p);
     notifyListeners();
+    _write(_col('pets').doc(p.id).set(p.toJson()));
   }
 
+  /// Call after changing fields of an existing pet (edit screen).
+  void updatePet(Pet p) {
+    notifyListeners();
+    _write(_col('pets').doc(p.id).set(p.toJson()));
+  }
+
+  /// Deletes the pet AND its medical records and appointments.
   void removePet(String id) {
+    final batch = _db.batch();
+    batch.delete(_col('pets').doc(id));
+    for (final r in records.where((r) => r.petId == id)) {
+      batch.delete(_col('records').doc(r.id));
+    }
+    for (final a in appointments.where((a) => a.petId == id)) {
+      batch.delete(_col('appointments').doc(a.id));
+    }
     pets.removeWhere((p) => p.id == id);
     records.removeWhere((r) => r.petId == id);
     appointments.removeWhere((a) => a.petId == id);
+    _onDataChanged();
     notifyListeners();
+    _write(batch.commit());
   }
 
+  // ---------------- Commands: medical records ----------------
   void addRecord(MedicalRecord r) {
     records.add(r);
     notifyListeners();
+    _write(_col('records').doc(r.id).set(r.toJson()));
+  }
+
+  void updateRecord(MedicalRecord r) {
+    notifyListeners();
+    _write(_col('records').doc(r.id).set(r.toJson()));
   }
 
   void removeRecord(String id) {
     records.removeWhere((r) => r.id == id);
     notifyListeners();
+    _write(_col('records').doc(id).delete());
   }
 
+  // ---------------- Commands: appointments ----------------
   void addAppointment(Appointment a) {
     appointments.add(a);
+    _onDataChanged();
+    NotificationService.instance
+        .showSaved(a, petById(a.petId)?.name ?? 'Your pet');
     notifyListeners();
+    _write(_col('appointments').doc(a.id).set(a.toJson()));
+  }
+
+  void updateAppointment(Appointment a) {
+    _onDataChanged();
+    notifyListeners();
+    _write(_col('appointments').doc(a.id).set(a.toJson()));
+  }
+
+  /// Marks an appointment as scheduled, in_progress or completed
+  /// (use the Appointment.scheduled / inProgress / completed constants).
+  void setAppointmentStatus(Appointment a, String status) {
+    a.status = status;
+    _onDataChanged();
+    notifyListeners();
+    _write(_col('appointments').doc(a.id).set(a.toJson()));
   }
 
   void removeAppointment(String id) {
     appointments.removeWhere((a) => a.id == id);
+    _onDataChanged();
     notifyListeners();
+    _write(_col('appointments').doc(id).delete());
   }
 
-  void markRead(String id) {
-    for (final n in notifications) {
-      if (n.id == id) n.read = true;
-    }
-    notifyListeners();
-  }
-
-  void markAllRead() {
-    for (final n in notifications) {
-      n.read = true;
-    }
-    notifyListeners();
-  }
-
-  /// Call after mutating an existing object in place (edit screens).
+  /// Only redraws the screens. It does NOT save anything: edit screens must
+  /// call updatePet / updateAppointment / updateRecord instead.
   void refresh() => notifyListeners();
 }

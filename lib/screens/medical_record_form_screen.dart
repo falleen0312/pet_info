@@ -47,7 +47,7 @@ class _MedicalRecordFormScreenState extends State<MedicalRecordFormScreen> {
         ..clinic = _clinic.text.trim()
         ..diagnosis = _diagnosis.text.trim()
         ..medication = _medication.text.trim();
-      s.refresh();
+            s.updateRecord(widget.record!);  
     } else {
       s.addRecord(MedicalRecord(
         id: newId(),

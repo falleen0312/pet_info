@@ -1,9 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../models/models.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/appointment_card.dart';
 import '../widgets/common.dart';
+import '../widgets/notice_banner.dart';
 import '../widgets/notification_bell.dart';
 import 'appointment_details_screen.dart';
 import 'appointment_form_screen.dart';
@@ -21,9 +23,14 @@ class AppointmentsScreen extends StatelessWidget {
     return ListenableBuilder(
       listenable: AppState.instance,
       builder: (context, _) {
-        final list = AppState.instance.upcoming;
+        final s = AppState.instance;
+        final list = s.upcoming; // everything that is not completed yet
         final next = list.isEmpty ? null : list.first;
         final others = list.skip(1).toList();
+        final completed = s.completedAppointments;
+        final now = DateTime.now();
+        final overdue =
+            list.where((a) => a.statusAt(now) == ApptStatus.overdue).length;
         return AppScaffold(
           actions: const [NotificationBell()],
           children: [
@@ -37,6 +44,12 @@ class AppointmentsScreen extends StatelessWidget {
               ]),
               style: AppText.label,
             ),
+            if (overdue > 0) ...[
+              const SizedBox(height: 12),
+              NoticeBanner(overdue == 1
+                  ? '1 appointment needs your update.'
+                  : '$overdue appointments need your update.'),
+            ],
             const SectionTitle('Upcoming Appointment'),
             if (next != null)
               AppointmentCard(
@@ -59,6 +72,12 @@ class AppointmentsScreen extends StatelessWidget {
             for (final a in others)
               AppointmentCard(
                   appointment: a, onView: () => _open(context, a.id)),
+            if (completed.isNotEmpty) ...[
+              const SectionTitle('Completed'),
+              for (final a in completed)
+                AppointmentCard(
+                    appointment: a, onView: () => _open(context, a.id)),
+            ],
           ],
         );
       },

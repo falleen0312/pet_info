@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../utils/format.dart';
+import 'appointment_status_chip.dart';
 import 'common.dart';
 
 /// Used on Home (1) and Appointments (8).
@@ -18,6 +19,7 @@ class AppointmentCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pet = AppState.instance.petById(appointment.petId);
+    final status = appointment.statusAt(DateTime.now());
     return SurfaceCard(
       onTap: showButton ? null : onView,
       child: Column(
@@ -42,7 +44,13 @@ class AppointmentCard extends StatelessWidget {
             Expanded(child: Text(appointment.clinic, style: AppText.label)),
           ]),
           const SizedBox(height: 10),
-          const StatusChip('Upcoming', ChipKind.upcoming),
+          AppointmentStatusChip(status),
+          if (status == ApptStatus.overdue) ...[
+            const SizedBox(height: 8),
+            Text('Needs your update',
+                style: AppText.caption.copyWith(
+                    color: AppColors.error, fontWeight: FontWeight.w600)),
+          ],
           if (showButton) ...[
             const SizedBox(height: 12),
             SecondaryButton(label: buttonLabel, onPressed: onView),

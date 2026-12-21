@@ -39,7 +39,7 @@ class PetDetailsScreen extends StatelessWidget {
               ('Species', pet.species),
               ('Breed', pet.breed),
               ('Gender', pet.gender),
-              ('Date of Birth', fmtDate(pet.dob)),
+              ('Date of Birth', pet.dobEstimated ? 'Not known (about ${ageText(pet.dob)})' : fmtDate(pet.dob)),
               ('Weight', '${pet.weightKg} kg'),
             ]),
             const SizedBox(height: 4),
